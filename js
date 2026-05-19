@@ -21,6 +21,11 @@ import java.nio.charset.Charset;
 public final class PlSqlExecutionUtil {
     private static final Pattern ORA_PATTERN = Pattern.compile("ORA-\\d{5}:[^\\n\\r]*");
     private static final Pattern SQLPLUS_ERROR_PATTERN = Pattern.compile("(ORA-\\d{5}|PLS-\\d{5}|SP2-\\d{4})[^\\n\\r]*");
+    private static final Pattern COMPILATION_ERROR_PATTERN = Pattern.compile("created with compilation errors", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PACKAGE_PATTERN = Pattern.compile(
+            "create\\s+(or\\s+replace\\s+)?package\\s+(body\\s+)?(\\\"?[a-zA-Z0-9_#$]+\\\"?)(?:\\s*\\.\\s*(\\\"?[a-zA-Z0-9_#$]+\\\"?))?",
+            Pattern.CASE_INSENSITIVE
+    );
 
     private PlSqlExecutionUtil() {
     }
@@ -94,8 +99,7 @@ public final class PlSqlExecutionUtil {
             for (String sql : statements) {
                 if (!sql.isBlank()) {
                     statement.execute(sql);
-                    // Intentionally ignore compilation warnings/errors to match SQL*Plus behavior
-                    // where "package created" may appear even if compilation errors exist.
+                    checkCompilationErrors(connection, sql);
                 }
             }
         }
@@ -125,7 +129,67 @@ public final class PlSqlExecutionUtil {
         if (sqlPlusMatcher.find()) {
             return sqlPlusMatcher.group();
         }
+        Matcher compilationMatcher = COMPILATION_ERROR_PATTERN.matcher(output);
+        if (compilationMatcher.find()) {
+            return "PL/SQL compilation errors";
+        }
         return null;
+    }
+
+    private static void checkCompilationErrors(Connection connection, String sql) throws SQLException, IOException {
+        Matcher matcher = PACKAGE_PATTERN.matcher(sql);
+        if (!matcher.find()) {
+            return;
+        }
+
+        String objectType = matcher.group(2) != null ? "PACKAGE BODY" : "PACKAGE";
+        String rawOwnerOrName = matcher.group(3);
+        String rawName = matcher.group(4);
+
+        if (rawOwnerOrName == null || rawOwnerOrName.isBlank()) {
+            return;
+        }
+
+        String owner = null;
+        String objectName = rawOwnerOrName;
+        if (rawName != null && !rawName.isBlank()) {
+            owner = rawOwnerOrName;
+            objectName = rawName;
+        }
+
+        owner = stripQuotes(owner);
+        objectName = stripQuotes(objectName);
+
+        String query = owner == null
+                ? "SELECT line, position, text FROM user_errors WHERE name = ? AND type = ? ORDER BY sequence"
+                : "SELECT line, position, text FROM all_errors WHERE owner = ? AND name = ? AND type = ? ORDER BY sequence";
+        try (java.sql.PreparedStatement ps = connection.prepareStatement(query)) {
+            int index = 1;
+            if (owner != null) {
+                ps.setString(index++, owner.toUpperCase());
+            }
+            ps.setString(index++, objectName.toUpperCase());
+            ps.setString(index, objectType);
+            try (java.sql.ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    int line = rs.getInt("line");
+                    int position = rs.getInt("position");
+                    String text = rs.getString("text");
+                    throw new IOException("PL/SQL compilation error at line " + line + ", pos " + position + ": " + text);
+                }
+            }
+        }
+    }
+
+    private static String stripQuotes(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        if (trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+            return trimmed.substring(1, trimmed.length() - 1);
+        }
+        return trimmed;
     }
 
     private static String getSqlPlusExecutable(DbConfig config) {
